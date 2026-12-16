@@ -1,12 +1,18 @@
-"""Static credentials and signed session tokens.
+"""Credentials and signed session tokens.
 
-Three ways in, all static by design (no IdP, no OAuth round trip):
+Four ways in:
 
   * username + password   -> PBKDF2-HMAC-SHA256 hashes in `users.json`
   * API key               -> SHA-256 digests in `users.json`, for CI and headless
   * Bifrost virtual key   -> `sk-bf-*`, checked live against Bifrost (optional)
+  * Google / GitHub / OIDC -> browser sign-in (oauth.py), only for an identity
+                              linked to an account in `users.json`
 
-Both exchange into the same artefact: an opaque, HMAC-signed session token the
+The first three are static: no round trip to an identity provider. The fourth
+is optional and never creates accounts; the IdP only proves who is at the
+browser, `users.json` still decides who may sign in.
+
+All exchange into the same artefact: an opaque, HMAC-signed session token the
 harness stores as a credential and replays on every later request. The harness
 has no refresh mechanism for command-issued credentials, so these are long
 lived and revoked server side by bumping a user's `version`.
@@ -24,7 +30,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 PBKDF2_ITERATIONS = 600_000
 PBKDF2_PREFIX = "pbkdf2_sha256"
@@ -35,6 +41,11 @@ VIRTUAL_KEY_PREFIX = "sk-bf-"
 #: Subjects of sessions opened with a Bifrost virtual key. Reserved: no entry in
 #: users.json may use it, so a local account can never impersonate one.
 VIRTUAL_KEY_SUBJECT = "vk:"
+#: Identity providers an account can be linked to (see oauth.py).
+IDENTITY_PROVIDERS = ("google", "github", "oidc")
+#: Marks the email form of an identity: `google:email:ana@corp.example`.
+IDENTITY_EMAIL_MARKER = "email:"
+_IDENTITY_MAX_LENGTH = 512
 
 # Verified against this when the user does not exist, so a wrong username and a
 # wrong password cost the same.
@@ -82,6 +93,45 @@ def generate_api_key() -> str:
     return f"ock_{secrets.token_urlsafe(32)}"
 
 
+def normalize_identity(value: Any) -> str:
+    """The canonical form of one identity, or AuthError.
+
+    Two forms, both prefixed with the provider (`google`, `github`, `oidc`):
+
+      * `<provider>:<subject>`        the IdP's stable user id (OIDC `sub`, GitHub's
+                                      numeric id). Survives renames and email changes.
+      * `<provider>:email:<address>`  a verified email address, lowercased.
+    """
+    if not isinstance(value, str):
+        raise AuthError(f"an identity must be a string, got {value!r}")
+    text = value.strip()
+    provider, separator, rest = text.partition(":")
+    if provider not in IDENTITY_PROVIDERS or not separator or not rest:
+        raise AuthError(
+            f"invalid identity {text!r}: use <provider>:<subject> or <provider>:email:<address>, "
+            f"with provider one of {', '.join(IDENTITY_PROVIDERS)}"
+        )
+    if len(text) > _IDENTITY_MAX_LENGTH or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise AuthError(f"invalid identity {text[:80]!r}: too long or contains whitespace")
+    if rest.startswith(IDENTITY_EMAIL_MARKER):
+        address = rest[len(IDENTITY_EMAIL_MARKER) :].lower()
+        local, at, domain = address.rpartition("@")
+        if not local or not at or not domain:
+            raise AuthError(f"invalid identity {text!r}: {address!r} is not an email address")
+        return f"{provider}:{IDENTITY_EMAIL_MARKER}{address}"
+    return f"{provider}:{rest}"
+
+
+def normalize_identities(values: Any) -> tuple[str, ...]:
+    """Validate a list of identities; canonical form, duplicates dropped, order kept."""
+    if not isinstance(values, (list, tuple)):
+        raise AuthError("identities must be a list of strings")
+    seen: dict[str, None] = {}
+    for value in values:
+        seen[normalize_identity(value)] = None
+    return tuple(seen)
+
+
 @dataclass(frozen=True)
 class User:
     name: str
@@ -90,6 +140,8 @@ class User:
     #: Bumped to invalidate every token already issued to this user.
     version: int = 1
     disabled: bool = False
+    #: Identities in an external IdP this account is linked to (browser sign-in).
+    identities: tuple[str, ...] = ()
 
     @classmethod
     def parse(cls, raw: Any) -> "User":
@@ -116,12 +168,17 @@ class User:
         version = raw.get("version", 1)
         if not isinstance(version, int) or isinstance(version, bool) or version < 1:
             raise AuthError(f"version for {name!r} must be a positive integer")
+        try:
+            identities = normalize_identities(raw.get("identities", []))
+        except AuthError as error:
+            raise AuthError(f"identities for {name!r}: {error}") from error
         return cls(
             name=name,
             password_hash=password,
             api_key_hashes=tuple(keys),
             version=version,
             disabled=bool(raw.get("disabled", False)),
+            identities=identities,
         )
 
 
@@ -131,6 +188,8 @@ class UserStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._users: dict[str, User] = {}
+        #: identity -> name of the account it is linked to
+        self._owners: dict[str, str] = {}
         self._mtime: float | None = None
         self._error: str | None = None
         self._missing = False
@@ -141,6 +200,7 @@ class UserStore:
             self._missing = False
         except OSError:
             self._users = {}
+            self._owners = {}
             self._mtime = None
             self._missing = True
             self._error = (
@@ -164,10 +224,18 @@ class UserStore:
             self._mtime = mtime
             return
         users: dict[str, User] = {}
+        owners: dict[str, str] = {}
         try:
             for entry in entries:
                 user = User.parse(entry)
                 users[user.name] = user
+            for user in users.values():
+                for identity in user.identities:
+                    if owners.setdefault(identity, user.name) != user.name:
+                        raise AuthError(
+                            f"identity {identity!r} is linked to both {owners[identity]!r} and {user.name!r}; "
+                            "an identity may belong to one account only"
+                        )
         except AuthError as error:
             # A malformed entry must never authenticate and must never be
             # reported as a bad password: keep serving the previous snapshot.
@@ -175,6 +243,7 @@ class UserStore:
             self._mtime = mtime
             return
         self._users = users
+        self._owners = owners
         self._mtime = mtime
         self._error = None
 
@@ -226,6 +295,25 @@ class UserStore:
         if user.disabled:
             raise AuthError(f"account {user.name!r} is disabled")
         return user
+
+    def find_by_identities(self, identities: Iterable[str]) -> User | None:
+        """The account linked to the first of `identities` that is linked to any.
+
+        The order is the priority: callers list the stable subject first and the
+        verified emails after, so a subject match wins over an email match even
+        when the email is linked to someone else. Disabled accounts are returned
+        too; the caller decides what that means. Identities not in canonical form
+        simply match nothing.
+        """
+        self.reload()
+        for identity in identities:
+            try:
+                owner = self._owners.get(normalize_identity(identity))
+            except AuthError:
+                continue
+            if owner is not None:
+                return self._users.get(owner)
+        return None
 
 
 class BifrostUnavailable(Exception):
