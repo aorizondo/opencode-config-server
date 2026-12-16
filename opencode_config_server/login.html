@@ -45,6 +45,13 @@
     border-bottom: 2px solid transparent; cursor: pointer;
   }
   .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .oauth { margin-top: 20px; }
+  .oauth-btn {
+    display: block; width: 100%; margin-top: 8px; padding: 10px; border: 1px solid var(--line);
+    border-radius: 8px; background: var(--card); color: var(--text); font: inherit; font-weight: 600; cursor: pointer;
+  }
+  .oauth-btn:hover { border-color: var(--accent); }
+  .oauth p.note { margin: 14px 0 0; }
   .panel[hidden] { display: none; }
   .submit {
     width: 100%; margin-top: 22px; padding: 11px; border: 0; border-radius: 8px;
@@ -71,6 +78,8 @@
     <label for="code">Code from OpenCode</label>
     <input id="code" name="code" autocomplete="off" spellcheck="false" maxlength="12"
            placeholder="ABCD-EFGH" value="__CODE__" required>
+
+    __OAUTH__
 
     <div class="tabs" role="tablist">
       <button type="button" role="tab" id="tab-key" aria-controls="panel-key" aria-selected="true">API key</button>
@@ -118,6 +127,23 @@
       message.textContent = text;
       message.hidden = false;
     };
+
+    document.querySelectorAll(".oauth-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        const typed = document.getElementById("code").value.trim();
+        if (!typed) {
+          show("err", "Enter the code from OpenCode first.");
+          document.getElementById("code").focus();
+          return;
+        }
+        // `login` echoes the cookie this page set: the server only starts a sign-in
+        // for requests that carry both, so a link on another site cannot start one.
+        window.location.assign(
+          "login/oauth/" + button.dataset.provider +
+          "?code=" + encodeURIComponent(typed) + "&login=" + encodeURIComponent(button.dataset.login),
+        );
+      });
+    });
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();

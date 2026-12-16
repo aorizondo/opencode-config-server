@@ -380,6 +380,106 @@ class TestUsers:
         assert (await panel.post("/auth/token", headers={"X-Api-Key": API_KEY})).status_code == 200
 
 
+# ------------------------------------------------------------------ identities
+
+
+class TestIdentities:
+    async def test_listing_shows_linked_identities(self, browser):
+        await browser.patch("/admin/api/users/ana.ruiz", json={"identities": ["github:583231"]})
+        listing = (await browser.get("/admin/api/users")).json()
+        names = {user["name"]: user for user in listing["users"]}
+        assert names["ana.ruiz"]["identities"] == ["github:583231"]
+        assert names["ci-runner"]["identities"] == []
+
+    async def test_identities_are_normalized_and_written(self, browser, config_dir):
+        response = await browser.patch(
+            "/admin/api/users/ana.ruiz",
+            json={"identities": ["google:112233", "github:583231", "oidc:email:Ana@Corp.example", "google:112233"]},
+        )
+        assert response.status_code == 200, response.text
+        expected = ["google:112233", "github:583231", "oidc:email:ana@corp.example"]
+        assert response.json()["user"]["identities"] == expected
+        assert users_on_disk(config_dir)["ana.ruiz"]["identities"] == expected
+        assert users_on_disk(config_dir)["ana.ruiz"]["password"], "other fields are left alone"
+
+    @pytest.mark.parametrize(
+        "value",
+        ["myspace:1", "Google:112233", "google:", "google:has space", "oidc:email:not-an-address", "github"],
+    )
+    async def test_invalid_identities_are_refused_and_nothing_is_written(self, browser, config_dir, value):
+        before = (config_dir / "users.json").read_text()
+        response = await browser.patch("/admin/api/users/ana.ruiz", json={"identities": [value]})
+        assert response.status_code == 422
+        assert "identity" in response.json()["detail"]
+        assert (config_dir / "users.json").read_text() == before
+
+    async def test_an_identity_belongs_to_one_account(self, browser, config_dir):
+        assert (await browser.patch("/admin/api/users/ci-runner", json={"identities": ["github:583231"]})).status_code == 200
+        response = await browser.patch("/admin/api/users/ana.ruiz", json={"identities": ["github:583231"]})
+        assert response.status_code == 409
+        assert "ci-runner" in response.json()["detail"]
+        assert "identities" not in users_on_disk(config_dir)["ana.ruiz"]
+
+    async def test_keeping_your_own_identity_is_not_a_conflict(self, browser):
+        await browser.patch("/admin/api/users/ana.ruiz", json={"identities": ["github:583231"]})
+        response = await browser.patch("/admin/api/users/ana.ruiz", json={"identities": ["github:583231", "google:9"]})
+        assert response.status_code == 200
+        assert response.json()["user"]["identities"] == ["github:583231", "google:9"]
+
+    async def test_removing_identities(self, browser, config_dir):
+        await browser.patch("/admin/api/users/ana.ruiz", json={"identities": ["github:583231", "google:9"]})
+        removed_one = await browser.patch("/admin/api/users/ana.ruiz", json={"identities": ["google:9"]})
+        assert removed_one.json()["user"]["identities"] == ["google:9"]
+        removed_all = await browser.patch("/admin/api/users/ana.ruiz", json={"identities": []})
+        assert removed_all.status_code == 200 and removed_all.json()["user"]["identities"] == []
+        assert "identities" not in users_on_disk(config_dir)["ana.ruiz"]
+
+    async def test_unknown_user_is_404(self, browser):
+        assert (await browser.patch("/admin/api/users/nobody", json={"identities": []})).status_code == 404
+
+
+# ------------------------------------------------------------------ sign-in providers
+
+
+class TestOAuthStatus:
+    async def test_lists_every_provider_with_its_callback_and_status(self, browser):
+        response = await browser.get("/admin/api/oauth")
+        assert response.status_code == 200
+        providers = {item["name"]: item for item in response.json()["providers"]}
+        assert set(providers) == {"google", "github", "oidc"}
+        assert all(item["status"] == "not_configured" for item in providers.values())
+        assert providers["google"]["callback_url"] == f"{BASE}/login/oauth/google/callback"
+        assert providers["oidc"]["label"] == "SSO"
+
+    async def test_reports_enabled_and_incomplete_and_hides_secrets(self, admin_settings):
+        configured = replace(
+            admin_settings,
+            google_client_id="google-public-client-id",
+            google_client_secret="google-secret-must-not-leak",
+            github_client_id="github-public-client-id",
+            oidc_issuer="https://sso.corp.example",
+            oidc_client_id="oidc-public-client-id",
+            oidc_client_secret="",
+            oidc_label="Entra",
+        )
+        app = create_app(configured)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            response = await client.get("/admin/api/oauth", headers=BEARER)
+        assert response.status_code == 200
+        text = response.text
+        assert "google-secret-must-not-leak" not in text
+        assert "github-public-client-id" not in text and "oidc-public-client-id" not in text
+        providers = {item["name"]: item for item in response.json()["providers"]}
+        assert providers["google"]["status"] == "enabled"
+        assert providers["github"]["status"] == "incomplete"
+        assert providers["oidc"]["status"] == "incomplete"
+        assert providers["oidc"]["label"] == "Entra"
+        assert providers["github"]["callback_url"] == f"{BASE}/login/oauth/github/callback"
+
+    async def test_requires_the_admin_session(self, panel):
+        assert (await panel.get("/admin/api/oauth")).status_code == 401
+
+
 # ------------------------------------------------------------------ skills
 
 

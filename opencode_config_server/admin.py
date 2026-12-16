@@ -39,7 +39,17 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from . import configdoc, jsonc, manifest, skills, store, variables
-from .auth import AuthError, RateLimiter, User, UserStore, generate_api_key, hash_api_key, hash_password
+from .auth import (
+    AuthError,
+    RateLimiter,
+    User,
+    UserStore,
+    generate_api_key,
+    hash_api_key,
+    hash_password,
+    normalize_identities,
+    normalize_identity,
+)
 from .settings import Settings
 
 logger = logging.getLogger("opencode_config_server.admin")
@@ -149,6 +159,8 @@ class NewApiKey(BaseModel):
 class UserChange(BaseModel):
     password: str | None = None
     disabled: bool | None = None
+    #: The complete list of identity-provider identities of this account; [] unlinks all.
+    identities: list[str] | None = None
 
 
 class NewSkill(BaseModel):
@@ -206,13 +218,36 @@ def user_summary(entry: dict[str, Any]) -> dict[str, Any]:
     keys = entry.get("api_keys", [])
     if isinstance(keys, str):
         keys = [keys]
+    identities = entry.get("identities", [])
     return {
         "name": entry.get("name"),
         "password": bool(entry.get("password")),
         "api_keys": [key_fingerprint(key) for key in keys if isinstance(key, str)],
+        "identities": [item for item in identities if isinstance(item, str)] if isinstance(identities, list) else [],
         "version": entry.get("version", 1),
         "disabled": bool(entry.get("disabled", False)),
     }
+
+
+def identity_owners(entries: list[Any], name: str, identities: tuple[str, ...]) -> dict[str, str]:
+    """identity -> the other account that already has it. Read from the file
+    under its lock, so a concurrent edit cannot slip a duplicate in."""
+    wanted = set(identities)
+    taken: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("name") == name:
+            continue
+        owned = entry.get("identities", [])
+        if not isinstance(owned, list):
+            continue
+        for value in owned:
+            try:
+                identity = normalize_identity(value)
+            except AuthError:
+                continue
+            if identity in wanted:
+                taken.setdefault(identity, str(entry.get("name")))
+    return taken
 
 
 def frontmatter(text: str) -> dict[str, str]:
@@ -567,6 +602,12 @@ def install(
                     detail=f"that key is already registered to {entry.get('name')!r}",
                 )
 
+    def canonical_identities(values: list[str]) -> tuple[str, ...]:
+        try:
+            return normalize_identities(values)
+        except AuthError as error:
+            raise HTTPException(status_code=UNPROCESSABLE, detail=str(error)) from error
+
     def check_password(password: str) -> None:
         if len(password) < MIN_PASSWORD_LENGTH:
             raise HTTPException(
@@ -628,6 +669,7 @@ def install(
         if body.password is not None:
             check_password(body.password)
             password_hash = await run_in_threadpool(hash_password, body.password)
+        identities = canonical_identities(body.identities) if body.identities is not None else None
 
         def apply(entries: list[Any]) -> dict[str, Any]:
             entry = find(entries, name)
@@ -637,9 +679,25 @@ def install(
                 entry["disabled"] = True
             elif body.disabled is False:
                 entry.pop("disabled", None)
+            if identities is not None:
+                taken = identity_owners(entries, name, identities)
+                if taken:
+                    detail = "; ".join(f"{identity!r} is already linked to {owner!r}" for identity, owner in taken.items())
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"{detail}: an identity belongs to one account only",
+                    )
+                if identities:
+                    entry["identities"] = list(identities)
+                else:
+                    entry.pop("identities", None)
             return user_summary(entry)
 
-        changes = [label for label, changed in (("password", password_hash), ("disabled", body.disabled)) if changed is not None]
+        changes = [
+            label
+            for label, changed in (("password", password_hash), ("disabled", body.disabled), ("identities", identities))
+            if changed is not None
+        ]
         return {"user": change_users(request, f"changed {', '.join(changes) or 'nothing'} for {name}", apply)}
 
     @api.delete("/users/{name}")
@@ -699,6 +757,27 @@ def install(
             return user_summary(entry)
 
         return {"user": change_users(request, f"revoked every session of {name}", bump)}
+
+    # -- sign-in providers (read-only; configured through OCS_* variables) ----
+
+    @api.get("/oauth")
+    async def oauth_status() -> dict[str, Any]:
+        """Which identity providers are set up, and where each one must redirect.
+        Client IDs and secrets never leave the server."""
+        enabled = config.oauth_providers
+        incomplete = config.oauth_incomplete
+        labels = {"google": "Google", "github": "GitHub", "oidc": config.oidc_label or "SSO"}
+        return {
+            "providers": [
+                {
+                    "name": name,
+                    "label": label,
+                    "status": "enabled" if name in enabled else "incomplete" if name in incomplete else "not_configured",
+                    "callback_url": f"{config.base_url}/login/oauth/{name}/callback",
+                }
+                for name, label in labels.items()
+            ],
+        }
 
     # -- variables ------------------------------------------------------------
 

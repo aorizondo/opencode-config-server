@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +35,11 @@ def _env_int(name: str, default: int) -> int:
         raise SettingsError(f"{name} must be an integer, got {raw!r}") from error
 
 
+def _env_text(overrides: dict[str, object], key: str, variable: str) -> str:
+    """A trimmed string setting: an explicit override wins over the environment."""
+    return str(overrides.pop(key, os.getenv(variable, ""))).strip()
+
+
 @dataclass(frozen=True)
 class Settings:
     #: Public origin clients reach, without trailing slash. Must be https in
@@ -61,16 +67,69 @@ class Settings:
     #: Honour X-Forwarded-For when rate limiting. Only enable behind a proxy
     #: you control, otherwise clients can forge their own rate-limit bucket.
     trust_proxy: bool = False
+    #: With `trust_proxy`: how many proxies of yours append to X-Forwarded-For.
+    #: The client is the N-th entry from the right; anything further left was
+    #: written by the client and is not trusted.
+    trusted_proxy_hops: int = 1
     #: Shared secret for the web admin panel at /admin. Empty disables the
     #: panel entirely (its routes are not even mounted).
     admin_token: str = field(default="", repr=False)
     #: Lifetime of a browser session in the admin panel.
     admin_session_hours: int = 8
+    #: Sign-in with an identity provider on the browser login page (oauth.py).
+    #: A provider is offered only when all of its variables are set.
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = field(default="", repr=False)
+    #: Text of the generic OIDC button: "Continue with <label>".
+    oidc_label: str = "SSO"
+    oidc_scopes: str = "openid email profile"
+    google_client_id: str = ""
+    google_client_secret: str = field(default="", repr=False)
+    github_client_id: str = ""
+    github_client_secret: str = field(default="", repr=False)
+    #: Only Google accounts of this Workspace domain may sign in ("" = any).
+    google_hosted_domain: str = ""
+    #: Per provider: may a *verified email* identify an account, or only the
+    #: provider's stable subject id? Subject-only is the stricter choice.
+    google_email_linking: bool = True
+    github_email_linking: bool = True
+    oidc_email_linking: bool = True
+    #: Provider sign-ins one client IP may start per rate-limit window. Separate
+    #: from failed-credential attempts: starting one is not an attack.
+    oauth_start_attempts: int = 60
     ephemeral_secret: bool = field(default=False, compare=False)
 
     @property
     def production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def oauth_providers(self) -> tuple[str, ...]:
+        """Providers offered on the login page: those with every variable set."""
+        enabled = []
+        if self.google_client_id and self.google_client_secret:
+            enabled.append("google")
+        if self.github_client_id and self.github_client_secret:
+            enabled.append("github")
+        if self.oidc_issuer and self.oidc_client_id and self.oidc_client_secret:
+            enabled.append("oidc")
+        return tuple(enabled)
+
+    @property
+    def oauth_incomplete(self) -> tuple[str, ...]:
+        """Providers with some but not all of their variables: left disabled, and
+        reported at startup so a typo does not pass for "not configured"."""
+        groups = {
+            "google": (self.google_client_id, self.google_client_secret),
+            "github": (self.github_client_id, self.github_client_secret),
+            "oidc": (self.oidc_issuer, self.oidc_client_id, self.oidc_client_secret),
+        }
+        return tuple(
+            name
+            for name, values in groups.items()
+            if any(values) and not all(values) and name not in self.oauth_providers
+        )
 
     @property
     def opencode_config_file(self) -> Path:
@@ -145,8 +204,27 @@ def load(**overrides: object) -> Settings:
         bootstrap_enabled=bool(overrides.pop("bootstrap_enabled", _env_bool("OCS_BOOTSTRAP_ENABLED", True))),
         skills_enabled=bool(overrides.pop("skills_enabled", _env_bool("OCS_SKILLS_ENABLED", True))),
         trust_proxy=bool(overrides.pop("trust_proxy", _env_bool("OCS_TRUST_PROXY", False))),
+        trusted_proxy_hops=int(overrides.pop("trusted_proxy_hops", _env_int("OCS_TRUSTED_PROXY_HOPS", 1))),
         admin_token=str(overrides.pop("admin_token", os.getenv("OCS_ADMIN_TOKEN", ""))).strip(),
         admin_session_hours=int(overrides.pop("admin_session_hours", _env_int("OCS_ADMIN_SESSION_HOURS", 8))),
+        oidc_issuer=_env_text(overrides, "oidc_issuer", "OCS_OIDC_ISSUER"),
+        oidc_client_id=_env_text(overrides, "oidc_client_id", "OCS_OIDC_CLIENT_ID"),
+        oidc_client_secret=_env_text(overrides, "oidc_client_secret", "OCS_OIDC_CLIENT_SECRET"),
+        oidc_label=_env_text(overrides, "oidc_label", "OCS_OIDC_LABEL") or "SSO",
+        oidc_scopes=_env_text(overrides, "oidc_scopes", "OCS_OIDC_SCOPES") or "openid email profile",
+        google_client_id=_env_text(overrides, "google_client_id", "OCS_GOOGLE_CLIENT_ID"),
+        google_client_secret=_env_text(overrides, "google_client_secret", "OCS_GOOGLE_CLIENT_SECRET"),
+        github_client_id=_env_text(overrides, "github_client_id", "OCS_GITHUB_CLIENT_ID"),
+        github_client_secret=_env_text(overrides, "github_client_secret", "OCS_GITHUB_CLIENT_SECRET"),
+        google_hosted_domain=_env_text(overrides, "google_hosted_domain", "OCS_GOOGLE_HOSTED_DOMAIN"),
+        google_email_linking=bool(
+            overrides.pop("google_email_linking", _env_bool("OCS_GOOGLE_EMAIL_LINKING", True))
+        ),
+        github_email_linking=bool(
+            overrides.pop("github_email_linking", _env_bool("OCS_GITHUB_EMAIL_LINKING", True))
+        ),
+        oidc_email_linking=bool(overrides.pop("oidc_email_linking", _env_bool("OCS_OIDC_EMAIL_LINKING", True))),
+        oauth_start_attempts=int(overrides.pop("oauth_start_attempts", _env_int("OCS_OAUTH_START_ATTEMPTS", 60))),
         ephemeral_secret=ephemeral,
     )
     if overrides:
@@ -171,6 +249,27 @@ def load(**overrides: object) -> Settings:
         raise SettingsError(
             f"OCS_ADMIN_SESSION_HOURS must be between 1 and 24, got {settings.admin_session_hours}"
         )
+    if settings.trusted_proxy_hops < 1:
+        raise SettingsError(f"OCS_TRUSTED_PROXY_HOPS must be at least 1, got {settings.trusted_proxy_hops}")
+    if settings.oauth_start_attempts < 1:
+        raise SettingsError(f"OCS_OAUTH_START_ATTEMPTS must be at least 1, got {settings.oauth_start_attempts}")
+    if settings.google_hosted_domain and not re.fullmatch(
+        r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+",
+        settings.google_hosted_domain,
+    ):
+        raise SettingsError(
+            f"OCS_GOOGLE_HOSTED_DOMAIN must be a bare domain like example.com, got {settings.google_hosted_domain!r}"
+        )
+    if settings.oidc_issuer:
+        if settings.production and not settings.oidc_issuer.startswith("https://"):
+            raise SettingsError(
+                f"OCS_OIDC_ISSUER must be https in production (the client secret travels to it), "
+                f"got {settings.oidc_issuer!r}"
+            )
+        if not settings.oidc_issuer.startswith(("https://", "http://")):
+            raise SettingsError(f"OCS_OIDC_ISSUER must be an http(s) URL, got {settings.oidc_issuer!r}")
+        if "openid" not in settings.oidc_scopes.split():
+            raise SettingsError(f"OCS_OIDC_SCOPES must include 'openid', got {settings.oidc_scopes!r}")
     if not settings.session_env.isidentifier():
         raise SettingsError(f"OCS_SESSION_ENV must be a valid variable name, got {settings.session_env!r}")
     return settings

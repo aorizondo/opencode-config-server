@@ -8,8 +8,10 @@ mechanism OpenCode v2 already ships: the `/.well-known/opencode` manifest.
   project config. Nothing is written to the employee's disk to deliver settings.
 - **Agents, commands, skills, MCP servers, permissions and plugins** all travel as
   data. Only tooling that must exist as a local binary needs the installer.
-- **Static credentials**: a username and password, or an API key. No identity
-  provider, no OAuth round trip.
+- **Static credentials**: a username and password, or an API key, with no
+  identity provider needed. Optionally, sign in with Google, GitHub or any OIDC
+  issuer: the provider only proves who is at the browser, and only identities
+  you link to an account in `users.json` get in.
 - **Changes land within 10 minutes**, in running sessions, with no restart and no
   re-login.
 
@@ -51,8 +53,9 @@ Windows has no bash, so its address serves a manifest whose login runs in
 Windows PowerShell 5.1 instead; everything else is identical.
 
 OpenCode prints a sign-in address and a code, and opens the browser when it can.
-The employee signs in there — username and password, a corporate API key, or a
-Bifrost virtual key — and OpenCode finishes on its own:
+The employee signs in there — username and password, a corporate API key, a
+Bifrost virtual key, or (when configured) Google, GitHub or the company's OIDC
+provider — and OpenCode finishes on its own:
 
 ```
 │  opencode-corp: sign in from your browser to finish the login:
@@ -199,6 +202,8 @@ OpenCode — MDM, a managed image, CI. The two properties cannot both hold.
 | `POST` | `/auth/device/token` | device code | polled; the session token once the code is approved |
 | `GET` | `/login` | none | the browser sign-in page |
 | `POST` | `/login/approve` | credentials in body | approve a user code with a password, API key or Bifrost key |
+| `GET` | `/login/oauth/{provider}` | none | with Google / GitHub / OIDC enabled: start a provider sign-in for a user code |
+| `GET` | `/login/oauth/{provider}/callback` | state + cookie | the provider's return; approves the code if the identity is linked |
 | `GET` | `/config/opencode.json` | `Bearer` | the corporate configuration |
 | `GET` | `/skills/{token}/index.json` | token in path | remote skill index |
 | `GET` | `/skills/{token}/{name}/{file}` | token in path | remote skill file |

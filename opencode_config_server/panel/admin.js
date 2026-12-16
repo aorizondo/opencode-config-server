@@ -1257,11 +1257,30 @@
 
   async function usersPage() {
     let data = await api("GET", "/users");
+    const oauth = await api("GET", "/oauth");
 
     const reload = async () => {
       data = await api("GET", "/users");
       render();
     };
+
+    const providerStatus = {
+      enabled: ["ok", "Enabled"],
+      incomplete: ["warn", "Incomplete"],
+      not_configured: ["", "Not configured"],
+    };
+    const providerSection = () => h("section", { class: "card" },
+      h("h3", { text: "Sign-in with Google, GitHub or SSO" }),
+      h("p", { class: "hint", text: "Employees can sign in with an identity linked to their account (see Manage). Register the callback URL at each provider. Client IDs and secrets are set in the server's OCS_* variables, and the server must be restarted after changing them." }),
+      h("table", { class: "list" },
+        h("thead", {}, h("tr", {}, h("th", { text: "Provider" }), h("th", { text: "Status" }), h("th", { text: "Callback URL to register" }))),
+        h("tbody", {}, oauth.providers.map((provider) => {
+          const [kind, label] = providerStatus[provider.status] || ["", provider.status];
+          return h("tr", {},
+            h("td", {}, h("strong", { text: provider.label })),
+            h("td", {}, h("span", { class: kind ? `chip ${kind}` : "chip", text: label })),
+            h("td", {}, copyBlock(provider.callback_url)));
+        }))));
 
     const existingKeyInput = () => h("input", {
       type: "password", id: uid(), autocomplete: "off", spellcheck: "false", placeholder: "sk-bf-… or any key, 20+ characters",
@@ -1339,6 +1358,7 @@
       const renderManage = () => {
         const password = h("input", { type: "password", autocomplete: "new-password", placeholder: "new password, 12+ characters", "aria-label": "New password" });
         const pasted = existingKeyInput();
+        const identityInput = h("input", { type: "text", id: uid(), spellcheck: "false", autocomplete: "off", placeholder: "github:583231" });
         put(body, 
           h("section", {},
             h("h3", { text: "Password" }),
@@ -1383,6 +1403,32 @@
                 })),
               h("p", { class: "hint", text: existingKeyHint() }))),
           h("section", {},
+            h("h3", { text: "Identity providers" }),
+            h("p", { class: "hint", text: "Lets this account sign in with Google, GitHub or SSO on the browser page. An identity belongs to one account only." }),
+            user.identities.length
+              ? user.identities.map((identity) => h("div", { class: "key-row" },
+                h("code", { text: identity }),
+                h("button", {
+                  type: "button", class: "btn small danger", text: "Unlink",
+                  onclick: async () => {
+                    if (await confirmBox(`Unlink ${identity}?`, "That identity can no longer sign in to this account.", { confirm: "Unlink", danger: true })) {
+                      await act("PATCH", base, { identities: user.identities.filter((item) => item !== identity) }, "Identity unlinked.");
+                    }
+                  },
+                })))
+              : h("p", { class: "hint", text: "No identities linked." }),
+            h("div", { class: "field paste-key" },
+              h("label", { for: identityInput.id, text: "Link an identity" }),
+              h("div", { class: "inline-form" }, identityInput,
+                h("button", {
+                  type: "button", class: "btn", text: "Link",
+                  onclick: async () => {
+                    const value = identityInput.value.trim();
+                    if (value && await act("PATCH", base, { identities: [...user.identities, value] }, "Identity linked.")) identityInput.value = "";
+                  },
+                })),
+              h("p", { class: "hint", text: "<provider>:<subject>, or <provider>:email:<address>. The provider is google, github or oidc. The login page shows the exact text to send you." }))),
+          h("section", {},
             h("h3", { text: "Variables" }),
             h("p", { class: "hint", text: "Values filled into {env:NAME} for this user only — their own provider keys, for instance." }),
             h("a", { class: "btn small", href: `#/variables/${enc(user.name)}`, text: "Edit this user's variables", onclick: () => dialog.close() })),
@@ -1424,7 +1470,8 @@
         h("td", {}, h("div", { class: "chips" },
           user.password ? h("span", { class: "chip", text: "password" }) : null,
           user.api_keys.length ? h("span", { class: "chip", text: `${user.api_keys.length} API key${user.api_keys.length > 1 ? "s" : ""}` }) : null,
-          !user.password && !user.api_keys.length ? h("span", { class: "chip warn", text: "cannot sign in" }) : null)),
+          user.identities.length ? h("span", { class: "chip", text: `${user.identities.length} identit${user.identities.length > 1 ? "ies" : "y"}` }) : null,
+          !user.password && !user.api_keys.length && !user.identities.length ? h("span", { class: "chip warn", text: "cannot sign in" }) : null)),
         h("td", {}, h("span", { class: user.disabled ? "chip err" : "chip ok", text: user.disabled ? "Disabled" : "Active" })),
         h("td", { class: "actions" }, h("button", { type: "button", class: "btn small", text: "Manage", onclick: () => manage(user) }))));
       put(main, 
@@ -1438,6 +1485,7 @@
         !data.exists && data.writable
           ? banner("info", "No users yet", [`${data.file} does not exist yet; it is created (readable only by the server) when you add the first user.`])
           : null,
+        providerSection(),
         h("section", { class: "card" },
           rows.length
             ? h("table", { class: "list" },
